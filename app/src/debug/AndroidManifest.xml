@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?><!--
+  TEMPORARY - debug builds only.
+
+  This manifest is merged into debug builds only, so nothing declared here can
+  reach a release APK. It exists to expose WhenProbeReceiver, which measures the
+  age at which Android starts rejecting a notification's `when` timestamp.
+
+  Delete this file together with app/src/debug/java/.../debugprobe/ when the
+  measurement is no longer needed.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.abdulmoizhussain.tasknotifier">
+
+    <application>
+        <receiver
+            android:name=".debugprobe.WhenProbeReceiver"
+            android:enabled="true"
+            android:exported="true" />
+    </application>
+
+</manifest>

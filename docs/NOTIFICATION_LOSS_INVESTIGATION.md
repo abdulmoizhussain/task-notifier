@@ -1,7 +1,7 @@
 # Notification Loss Investigation
 
-Status: **ROOT CAUSE CONFIRMED (§8) — Android ignores enqueues whose `setWhen` timestamp is too old. Fix not yet applied.**
-Last updated: 2026-09-20
+Status: **FIXED (§9) — verified on an emulator. Platform behaviour measured in §10. Not yet confirmed on the Samsung device.**
+Last updated: 2026-09-27
 
 Symptom as reported: ongoing task notifications disappear from the notification
 shade after the app has been left alone for some days. Reproduced only on a
@@ -428,6 +428,192 @@ user-visible change and should be a deliberate choice.
 
 The exact cutoff the platform applies was not measured. It is worth determining
 if any behaviour is to depend on it, though the fix does not require knowing it.
+
+---
+
+## 9. Fix applied 2026-09-27
+
+`MyNotificationManager` now routes every `setWhen` value through `safeWhen()`,
+which substitutes the current time when the requested timestamp is more than
+60 seconds in the past. Applied centrally, so all three affected paths are
+covered by one change:
+
+| Path | Previously passed | Effect |
+| --- | --- | --- |
+| Swipe-to-reappear (`NotificationDismissedBroadcastReceiver`) | `task.dateTime` | restore always dropped for older reminders |
+| Restart Service reviver (`TaskNotifierAndroidService`) | `task.dateTime` | same |
+| Fired alarm (`SendNotificationBroadcastReceiver`) | `task.dateTime` | dropped whenever the alarm ran late |
+| Notify Now (`ActivityAddTask`) | `System.currentTimeMillis()` | was never affected — this is why it always worked |
+
+No other behaviour was changed. The reviver still posts in its original tight
+loop, since §7 established spacing was never relevant.
+
+### 9.1 Verification
+
+Reproduced the failure, applied the fix, re-ran the same steps.
+
+Before — swipe a notification:
+
+```text
+NOTIFICATION_DISMISSED_RECEIVED   task=112
+DISMISSED_NOTIFICATION_RESTORING  task=112
+NOTIFICATION_POST_REQUESTED       task=112  whenMillis=1786745340000
+NotificationService: Ignored enqueue for old 1786745340000 notification ...|112|
+NOTIFICATION_POST_LOST            task=112  activeNotificationIds=[]
+```
+
+After:
+
+```text
+NOTIFICATION_DISMISSED_RECEIVED   task=113
+DISMISSED_NOTIFICATION_RESTORING  task=113
+NOTIFICATION_POST_REQUESTED       task=113  whenMillis=1790502829143   <- now
+NOTIFICATION_POST_RESULT          task=113  active=[110,111,112,113,106,107,108,109,1]
+NOTIFICATION_POST_VERIFIED        task=113  still alive 2.5 s later
+```
+
+No `Ignored enqueue` line in logcat. Restart Service also now restores all eight
+in-progress notifications, and the silent channel receives notifications for the
+first time in any of these experiments.
+
+### 9.2 Open points
+
+- Only verified on an API 37 emulator. One UI 8.5 may apply a different cutoff,
+  so confirmation on the Samsung is still needed.
+- The platform's actual cutoff was never measured; the 60-second grace is
+  deliberately far below any plausible threshold rather than tuned to it.
+- The notification's shade timestamp and sort position now reflect the re-post
+  time rather than the scheduled time for older reminders. The scheduled time is
+  still visible because `Globals.createTitleForTask` puts it in the title.
+- §4's unrelated defects (phantom notification id 0, `AppStartup` configuring
+  the wrong channel object) are still open.
+
+---
+
+## 10. What `setWhen` actually does now
+
+Researched 2026-09-27, because the behaviour in §8 looked like an undocumented
+platform change. It is.
+
+### 10.1 The API documentation never mentions it
+
+Checked directly against the framework sources installed on this machine
+(`Android/Sdk/sources/android-{30,33,35,36.1,37.0}`). The `setWhen` javadoc is
+unchanged in substance across all of them, and in API 35+ it actually got
+*shorter* — it lost the "for apps targeting N and above, this time is not shown
+by default" clause:
+
+```java
+/**
+ * Add a timestamp pertaining to the notification (usually the time the event occurred).
+ * @see Notification#when
+ */
+```
+
+Neither `setWhen` nor the `Notification.when` field javadoc mentions age-based
+rejection anywhere through API 37. Android 16's
+[Behavior changes: all apps](https://developer.android.com/about/versions/16/behavior-changes-all)
+does not mention it either.
+
+Worse, the `Notification.when` javadoc still positively recommends the pattern
+that now fails:
+
+> Indefinite events should be timestamped according to when the activity began.
+> Notification of a completed file download should be stamped when the download
+> finished.
+
+Stamping a notification with a historical event time is what the documentation
+tells you to do, and is exactly what this app did.
+
+### 10.2 When the enforcement appeared
+
+The platform log string is:
+
+```text
+Ignored enqueue for old <when> notification <key>
+```
+
+The `NotificationManagerService.java` sources shipped with API 30, 31 and 33
+contain only `"Ignored enqueue for snoozed notification"` — the `old` variant is
+absent from all three. So the check was added **after API 33**. Google stopped
+shipping that file in the SDK sources from API 34 onward, so the current
+condition and its constant cannot be read locally.
+
+Press reporting attributes it to Android 15 QPR1 Beta 2, with a two-week cutoff.
+[Android Authority](https://www.androidauthority.com/android-15-qpr1-old-notifications-3483958/)
+originally described it as suppressing *alerts* (no sound or vibration);
+[Android Police](https://www.androidpolice.com/android-16-takes-a-hard-stance-against-notification-overload/)
+described Android 16 as blocking such notifications.
+
+Our measurements show it is a **hard drop**, not silencing: the notification
+never reaches the shade, never appears in `getActiveNotifications()`, and no
+delete intent ever fires.
+
+### 10.3 Measured threshold
+
+Measured with `WhenProbeReceiver` (§10.5) on an API 37 emulator, posting one
+notification per age and checking which survived:
+
+| Age of `when` | Accepted |
+| --- | --- |
+| now, 1 d, 7 d, 12 d, 13.00 d, 13.50 d, 13.90 d | yes |
+| 14.00 d, 14.10 d, 14.50 d, 15 d, 16 d, 18 d, 20 d, 21 d, 22 d, 23 d, 24 d, 25 d, 28 d, 30 d, 45 d | **no** |
+
+**The cutoff is exactly 14 days.** Re-running on the silent channel with
+`ongoing = true` — the exact configuration of the notifications that were being
+lost — produced an identical boundary, confirming that channel, importance and
+the ongoing flag are all irrelevant. Only the age of `when` matters.
+
+### 10.4 The Samsung device does not match AOSP
+
+Recomputing the age of `when` at each accept/reject in the 2026-09 export gives
+a different boundary on One UI 8.5 / API 36:
+
+| Post | Age of `when` | Outcome |
+| --- | --- | --- |
+| 08-23 07:05 | 12.34 d | accepted |
+| 08-26 15:38 | 15.70 d | accepted |
+| 08-31 15:28 | 20.69 d | accepted |
+| 09-03 17:37 | 23.77 d | **rejected** |
+
+Each "accepted" row is backed by a delete intent firing 72 h later, which only
+happens for a notification that was genuinely live. A 15.70 d and a 20.69 d post
+were therefore accepted on the device, where AOSP would have rejected both.
+
+So One UI 8.5 applies a **longer** threshold than AOSP's 14 days, somewhere in
+`(20.69, 23.77]` days — plausibly three weeks. Do not assume 14 days is
+universal, and do not design against any specific value.
+
+### 10.5 The measurement tool
+
+`app/src/debug/java/.../debugprobe/WhenProbeReceiver.kt`, with
+`app/src/debug/AndroidManifest.xml`. Both live in the **debug source set only**,
+so neither can reach a release build.
+
+```bash
+adb shell am broadcast -n io.github.abdulmoizhussain.tasknotifier/.debugprobe.WhenProbeReceiver
+```
+
+Optional: `--es channel silent`, `--ez ongoing true`. Results print as a table
+under logcat tag `WhenProbe` and are recorded as a `WHEN_PROBE_RESULT`
+diagnostic event. It calls `NotificationManager.notify` directly, bypassing
+`MyNotificationManager.safeWhen`, which would otherwise clamp the values being
+measured. Probe notification ids start at 900001 and are all cancelled before it
+finishes.
+
+**This is temporary.** Delete both files when the measurement is no longer
+wanted.
+
+### 10.6 Consequences for this app
+
+- `when` is no longer a display hint. It is an input the platform validates and
+  will reject the entire post over, silently, with no exception and no callback.
+- Only the past is policed. A future `when` remains explicitly endorsed by the
+  javadoc ("Notification of an upcoming meeting should be stamped with the time
+  the meeting will begin (that is, in the future)"), so scheduling ahead is safe.
+- The 60-second grace in `safeWhen` (§9) is far below both the AOSP 14-day cutoff
+  and the device's longer one, so it is safe against either, and against a
+  future tightening.
 
 ---
 

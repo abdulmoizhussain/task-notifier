@@ -21,6 +21,38 @@ import io.github.abdulmoizhussain.tasknotifier.diagnostics.NotificationTelemetry
 
 class MyNotificationManager {
     companion object {
+        /** How stale `when` may be before [safeWhen] replaces it with the current time. */
+        private const val WHEN_GRACE_MILLIS = 60_000L
+
+        /**
+         * Android refuses to post a notification whose `when` is too far in the past,
+         * silently. The platform logs it and drops the enqueue:
+         *
+         *     NotificationService: Ignored enqueue for old <when> notification
+         *                          0|<package>|<id>|null|<uid>
+         *
+         * Both re-post paths passed the task's original scheduled time, which for an
+         * older reminder is weeks in the past, so every restore was being discarded:
+         * swipe-to-reappear (NotificationDismissedBroadcastReceiver) and the Restart
+         * Service reviver. A fired alarm is affected too whenever it runs late.
+         *
+         * A re-post genuinely happens now, so now is the honest timestamp, and the
+         * scheduled time is still shown to the user either way because
+         * Globals.createTitleForTask puts it in the notification title.
+         *
+         * The exact cutoff the platform applies is undocumented, so anything older
+         * than a short grace period falls back to now. That is safe whatever the
+         * real cutoff turns out to be, while still preserving the scheduled time for
+         * an alarm that fires on time.
+         */
+        private fun safeWhen(requestedWhen: Long): Long {
+            val now = System.currentTimeMillis()
+            if (requestedWhen <= 0L || requestedWhen < now - WHEN_GRACE_MILLIS) {
+                return now
+            }
+            return requestedWhen
+        }
+
         private fun pendingIntentFlags(): Int {
             var flags = PendingIntent.FLAG_UPDATE_CURRENT
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -100,7 +132,7 @@ class MyNotificationManager {
             makePersistentUntilAcknowledged(builder, context, notificationId, onGoing)
             keepTaskNotificationSeparate(builder, notificationId)
 
-            builder.setWhen(setWhen)
+            builder.setWhen(safeWhen(setWhen))
             builder.setShowWhen(true)
 
             val notification = builder.build()
@@ -144,7 +176,7 @@ class MyNotificationManager {
             makePersistentUntilAcknowledged(builder, context, notificationId, onGoing)
             keepTaskNotificationSeparate(builder, notificationId)
 
-            builder.setWhen(setWhen)
+            builder.setWhen(safeWhen(setWhen))
             builder.setShowWhen(true)
 
             val notification = builder.build()
@@ -191,7 +223,7 @@ class MyNotificationManager {
             makePersistentUntilAcknowledged(builder, context, notificationId, onGoing)
             keepTaskNotificationSeparate(builder, notificationId)
 
-            builder.setWhen(setWhen)
+            builder.setWhen(safeWhen(setWhen))
             builder.setShowWhen(true)
 
             val notification = builder.build()
