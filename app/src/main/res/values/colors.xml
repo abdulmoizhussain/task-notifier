@@ -22,4 +22,10 @@
     <color name="danger_surface">#FDECEA</color>
     <color name="neutral_chip">#E9ECF2</color>
     <color name="pressed_surface">#E4E8F2</color>
+    <color name="primary_surface">#E7EAF7</color>
+    <color name="primary_outline">#B9C2E4</color>
+    <color name="danger_outline">#EFC0B9</color>
+    <color name="disabled_surface">#EDEFF4</color>
+    <color name="disabled_outline">#DEE2EB</color>
+    <color name="disabled_text">#9AA2B1</color>
 </resources>

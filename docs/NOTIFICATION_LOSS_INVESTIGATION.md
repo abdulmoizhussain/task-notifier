@@ -1,6 +1,6 @@
 # Notification Loss Investigation
 
-Status: **open — root cause not yet proven, but now reproducible on an emulator (see §6.1)**
+Status: **ROOT CAUSE CONFIRMED (§8) — Android ignores enqueues whose `setWhen` timestamp is too old. Fix not yet applied.**
 Last updated: 2026-09-20
 
 Symptom as reported: ongoing task notifications disappear from the notification
@@ -293,6 +293,141 @@ differ in *two* ways, not one. The 8 lost posts were all on the SILENT channel
 via `notifySilently`; the surviving post was on the DEFAULT channel via
 `notify`. Channel and burst are therefore confounded. The clean experiment is to
 post on one channel only, varying nothing but the inter-post gap.
+
+---
+
+## 7. Spacing fix applied 2026-09-20 — did NOT work
+
+`TaskNotifierAndroidService` was restructured so the reviver posts with a gap
+between notifications (400 ms for 8 tasks, budget-capped) and runs off the main
+thread, since the old `runBlocking` loop could not absorb delays without ANR
+risk.
+
+**Result: the symptom is unchanged.** On the same emulator, the reviver posted
+8 notifications spaced 400 ms apart over ~3 seconds, and all 8 still logged
+`NOTIFICATION_POST_LOST`. `REVIVER_SPACING_CHOSEN` confirms the spacing was
+actually applied.
+
+**This substantially weakens H1.** Inter-post spacing is not the discriminator,
+at least not at 400 ms. The confound flagged in §6.1 was the real signal: the
+lost posts and the surviving post differed by *channel*, not by timing.
+
+### 7.1 New evidence: the SILENT channel never receives a notification
+
+`dumpsys notification` on the emulator, after both experiments:
+
+```text
+NotificationChannel{mId='NOTIFICATION_CHANNEL_DEFAULT', mImportance=4,
+                    mLastNotificationUpdateTimeMs=1789910208689, mDeleted=false}
+NotificationChannel{mId='NOTIFICATION_CHANNEL_SILENT',  mImportance=2,
+                    mLastNotificationUpdateTimeMs=0,     mDeleted=false}
+```
+
+App importance is `DEFAULT`, neither channel is blocked or deleted, and
+`notificationsEnabled` was `true` throughout. Yet the silent channel's
+`mLastNotificationUpdateTimeMs` is **0** — the platform has never recorded a
+successful post on it, while the default channel has.
+
+So the failure tracks `notifySilently` / the silent channel, not posting rate.
+
+Candidate mechanisms now worth investigating, in place of H1:
+
+- `NotificationCompat.Builder.setSilent(true)` on a notification that is also a
+  *group child with no summary* (`setGroup(...)` + `setGroupSummary(false)`).
+  This combination drives group alert behaviour and interacts with grouping in
+  ways worth isolating — note this overlaps with **H3**, which now looks more
+  promising than it did.
+- The silent channel's `IMPORTANCE_LOW` (2) combined with `setOngoing(true)`.
+- `setWhen(task.dateTime)` — the reviver stamps a timestamp that is often weeks
+  old, whereas the surviving Notify Now post used the current time. Untested.
+
+### 7.2 Status of the spacing change
+
+**Reverted on 2026-09-27** and never committed. It did not fix the reported bug,
+and it also appeared to disturb behaviour that had been working — unsurprising,
+since it moved the reviver off the main thread and handed ownership of
+`stopSelfResult` to a coroutine, which changes service lifecycle timing.
+
+`TaskNotifierAndroidService` is therefore back to its state in commit `057b373`.
+All the diagnostics added on 2026-09-20 (§6) are committed and remain in place;
+the only logging lost with the revert was `REVIVER_SPACING_CHOSEN`, which
+reported the spacing value and is meaningless without the spacing behaviour.
+
+The lesson worth keeping: the reviver still posts in a tight, unspaced loop, and
+that is fine — §8 shows spacing was never the problem.
+
+---
+
+## 8. ROOT CAUSE CONFIRMED — Android ignores notifications with an old `when`
+
+Captured from `logcat` during a Restart Service run on the API 37 emulator:
+
+```text
+D NotificationService: Ignored enqueue for old 1786745280000 notification
+                       0|io.github.abdulmoizhussain.tasknotifier|106|null|10228
+D NotificationService: Ignored enqueue for old 1786745340000 notification
+                       0|io.github.abdulmoizhussain.tasknotifier|113|null|10228
+```
+
+One line per lost notification, eight for eight. The platform states plainly
+that it **ignored the enqueue because the notification is old**, and the number
+it prints is exactly the value passed to `setWhen`.
+
+`MyNotificationManager.notifySilently` is called with the task's scheduled time:
+
+```kotlin
+MyNotificationManager.notifySilently(
+    context, task.id,
+    Globals.createTitleForTask(task.dateTime, task.sentCount),
+    task.description,
+    task.dateTime,   // <-- becomes setWhen(...)
+    true,
+)
+```
+
+For a reminder whose `dateTime` is weeks or months in the past, the post is
+dropped outright. `notify()` is unaffected only because its callers pass the
+current time.
+
+### 8.1 This explains every observation
+
+| Observation | Explanation |
+| --- | --- |
+| Symptom appears "after a few days" | The notification's `when` has to age past the platform's cutoff first |
+| Ids 4 and 6 died permanently, newer ids did not | Their `dateTime` (2026-08-13) was the oldest in the database |
+| The 72 h restore cycle worked, then stopped forever | Each restore re-posts the **same** old `when`; once past the cutoff, every restore is ignored |
+| Notify Now always works | It passes `System.currentTimeMillis()` |
+| Swipe-to-reappear broken | `NotificationDismissedBroadcastReceiver` passes `task.dateTime` |
+| Restart Service broken | The reviver passes `task.dateTime` |
+| 22 silent posts survived on the device | Those were posted while their `when` was still recent enough |
+
+### 8.2 Hypotheses now closed
+
+- **H1 (burst / rate limiting)** — refuted. 400 ms spacing changed nothing (§7).
+- **H2 (same-id re-post spam)** — refuted as a cause. The correlation with ids 4
+  and 6 was real but incidental: they had both the most re-posts *and* the
+  oldest `dateTime`. The age of `when`, not the repetition, is what mattered.
+- **H3 (group key)** — refuted. `notify()` applies the identical grouping and
+  works.
+- **H4 (delete-intent race)** — not needed.
+- **H5 (deep sleep / force-stop)** — not needed.
+- **Silent channel** (§7.1) — refuted. Posting the same path on the DEFAULT
+  channel still failed. The `mLastNotificationUpdateTimeMs=0` reading was a
+  *consequence* of every silent post being ignored, not a cause.
+
+### 8.3 Direction for the fix
+
+Do not pass a historical timestamp to `setWhen`. The scheduled time is already
+shown to the user by `Globals.createTitleForTask`, which formats
+`task.dateTime` into the notification title, so `when` is not carrying unique
+information.
+
+Open question before implementing: the notification's displayed timestamp and
+its sort position in the shade both come from `when`, so changing it is a
+user-visible change and should be a deliberate choice.
+
+The exact cutoff the platform applies was not measured. It is worth determining
+if any behaviour is to depend on it, though the fix does not require knowing it.
 
 ---
 
